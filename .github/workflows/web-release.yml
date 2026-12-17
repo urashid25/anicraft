@@ -1,0 +1,137 @@
+# Nightly: when storytold/anicraft publishes a new stable release, move this fork to that release's
+# tag, build the web bundle with packaging/web/package.sh and publish it as a release with the same
+# tag. Pre-releases and drafts are ignored (the "latest" release endpoint skips them).
+#
+# Needs a repository secret SYNC_PAT: a fine-grained personal access token for this repository with
+# Contents: read/write and Workflows: read/write (pushes can touch .github/workflows).
+name: Web release
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: web-release
+  cancel-in-progress: false
+
+env:
+  PARENT_REPO: storytold/anicraft
+  GH_TOKEN: ${{ secrets.SYNC_PAT }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Find the parent's latest stable release
+        id: parent
+        run: |
+          set -euo pipefail
+          json="$(gh api "repos/$PARENT_REPO/releases/latest")"
+          echo "tag=$(jq -r .tag_name <<<"$json")" >> "$GITHUB_OUTPUT"
+          echo "name=$(jq -r '.name // .tag_name' <<<"$json")" >> "$GITHUB_OUTPUT"
+          jq -r '.body // ""' <<<"$json" > "$RUNNER_TEMP/notes.md"
+
+      - name: Does this fork already have that release?
+        id: check
+        env:
+          TAG: ${{ steps.parent.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists in $GITHUB_REPOSITORY: nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New release $TAG in $PARENT_REPO."
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Plain git instead of actions/checkout: this repository only allows actions owned by it.
+      - name: Check out this fork
+        if: steps.check.outputs.new == 'true'
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git clone --branch "$BRANCH" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      # Brings the default branch up to the release tag and no further. Commits that exist only in
+      # this fork (such as this workflow) are replayed on top of the tag.
+      - name: Sync the fork to the release tag
+        if: steps.check.outputs.new == 'true'
+        env:
+          TAG: ${{ steps.parent.outputs.tag }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch "https://github.com/$PARENT_REPO.git" "refs/tags/$TAG:refs/tags/$TAG"
+          # Rebuild the branch as "the parent's tag + this workflow file". The branch's own history
+          # is not replayed: release tags can sit on a different parent branch than main, which
+          # makes "which commits are fork-only" unreliable and turns replays into conflicts.
+          old="$(git rev-parse HEAD)"
+          git checkout -B "$BRANCH" "refs/tags/$TAG"
+          git checkout "$old" -- .github/workflows/web-release.yml
+          if ! git diff --cached --quiet; then
+            git commit -m "Add the web release workflow"
+          fi
+          git log --oneline -3
+          git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          # The release below reuses this tag, so it points at the parent's own commit.
+          git push origin "refs/tags/$TAG"
+
+      # Build the parent's code exactly as tagged, without this fork's extra commits.
+      - name: Check out the release tag
+        if: steps.check.outputs.new == 'true'
+        env:
+          TAG: ${{ steps.parent.outputs.tag }}
+        run: git checkout --detach "refs/tags/$TAG"
+
+      # The runner image already has rustup and stable Rust. No build cache (the cache action isn't
+      # allowed either), which is fine: builds only happen when the parent publishes a release.
+      - name: Add the wasm32 target
+        if: steps.check.outputs.new == 'true'
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      # The parent's official builds embed the UI fonts from storytold/craft-fonts (OFL-1.1);
+      # without them the app falls back to egui's default fonts. Pinned to the commit the parent's
+      # release.yml uses (craft-fonts-ref), so builds are reproducible.
+      - name: Fetch the UI fonts
+        if: steps.check.outputs.new == 'true'
+        env:
+          CRAFT_FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
+        run: |
+          set -euo pipefail
+          git clone https://github.com/storytold/craft-fonts.git "$RUNNER_TEMP/craft-fonts"
+          git -C "$RUNNER_TEMP/craft-fonts" checkout --detach "$CRAFT_FONTS_REF"
+          echo "CRAFT_FONTS_DIR=$RUNNER_TEMP/craft-fonts" >> "$GITHUB_ENV"
+
+      - name: Build the web release zip
+        if: steps.check.outputs.new == 'true'
+        run: |
+          set -euo pipefail
+          packaging/web/package.sh
+          ls -l dist/release
+          compgen -G "dist/release/anicraft-web-*.zip" >/dev/null
+
+      - name: Create the release
+        if: steps.check.outputs.new == 'true'
+        env:
+          TAG: ${{ steps.parent.outputs.tag }}
+          TITLE: ${{ steps.parent.outputs.name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/release/anicraft-web-*.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TITLE" \
+            --notes-file "$RUNNER_TEMP/notes.md"
